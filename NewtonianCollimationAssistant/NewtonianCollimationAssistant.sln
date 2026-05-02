@@ -1,0 +1,62 @@
+﻿
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.0.31903.59
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "CollimationAssistant.Core", "CollimationAssistant.Core\CollimationAssistant.Core.csproj", "{198E4B74-BF4F-4F34-A6A5-5E0FCBF5A69A}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "CollimationAssistant.NINAPlugin", "CollimationAssistant.NINAPlugin\CollimationAssistant.NINAPlugin.csproj", "{DC634DAB-93A0-4861-9546-F608714CAB17}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "CollimationAssistant.Tests", "CollimationAssistant.Tests\CollimationAssistant.Tests.csproj", "{D9B0C55E-67C9-4775-9139-5DE6E9AE110B}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Debug|x64 = Debug|x64
+		Debug|x86 = Debug|x86
+		Release|Any CPU = Release|Any CPU
+		Release|x64 = Release|x64
+		Release|x86 = Release|x86
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{198E4B74-BF4F-4F34-A6A5-5E0FCBF5A69A}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{198E4B74-BF4F-4F34-A6A5-5E0FCBF5A69A}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{198E4B74-BF4F-4F34-A6A5-5E0FCBF5A69A}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{198E4B74-BF4F-4F34-A6A5-5E0FCBF5A69A}.Debug|x64.Build.0 = Debug|Any CPU
+		{198E4B74-BF4F-4F34-A6A5-5E0FCBF5A69A}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{198E4B74-BF4F-4F34-A6A5-5E0FCBF5A69A}.Debug|x86.Build.0 = Debug|Any CPU
+		{198E4B74-BF4F-4F34-A6A5-5E0FCBF5A69A}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{198E4B74-BF4F-4F34-A6A5-5E0FCBF5A69A}.Release|Any CPU.Build.0 = Release|Any CPU
+		{198E4B74-BF4F-4F34-A6A5-5E0FCBF5A69A}.Release|x64.ActiveCfg = Release|Any CPU
+		{198E4B74-BF4F-4F34-A6A5-5E0FCBF5A69A}.Release|x64.Build.0 = Release|Any CPU
+		{198E4B74-BF4F-4F34-A6A5-5E0FCBF5A69A}.Release|x86.ActiveCfg = Release|Any CPU
+		{198E4B74-BF4F-4F34-A6A5-5E0FCBF5A69A}.Release|x86.Build.0 = Release|Any CPU
+		{DC634DAB-93A0-4861-9546-F608714CAB17}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{DC634DAB-93A0-4861-9546-F608714CAB17}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{DC634DAB-93A0-4861-9546-F608714CAB17}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{DC634DAB-93A0-4861-9546-F608714CAB17}.Debug|x64.Build.0 = Debug|Any CPU
+		{DC634DAB-93A0-4861-9546-F608714CAB17}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{DC634DAB-93A0-4861-9546-F608714CAB17}.Debug|x86.Build.0 = Debug|Any CPU
+		{DC634DAB-93A0-4861-9546-F608714CAB17}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{DC634DAB-93A0-4861-9546-F608714CAB17}.Release|Any CPU.Build.0 = Release|Any CPU
+		{DC634DAB-93A0-4861-9546-F608714CAB17}.Release|x64.ActiveCfg = Release|Any CPU
+		{DC634DAB-93A0-4861-9546-F608714CAB17}.Release|x64.Build.0 = Release|Any CPU
+		{DC634DAB-93A0-4861-9546-F608714CAB17}.Release|x86.ActiveCfg = Release|Any CPU
+		{DC634DAB-93A0-4861-9546-F608714CAB17}.Release|x86.Build.0 = Release|Any CPU
+		{D9B0C55E-67C9-4775-9139-5DE6E9AE110B}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{D9B0C55E-67C9-4775-9139-5DE6E9AE110B}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{D9B0C55E-67C9-4775-9139-5DE6E9AE110B}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{D9B0C55E-67C9-4775-9139-5DE6E9AE110B}.Debug|x64.Build.0 = Debug|Any CPU
+		{D9B0C55E-67C9-4775-9139-5DE6E9AE110B}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{D9B0C55E-67C9-4775-9139-5DE6E9AE110B}.Debug|x86.Build.0 = Debug|Any CPU
+		{D9B0C55E-67C9-4775-9139-5DE6E9AE110B}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{D9B0C55E-67C9-4775-9139-5DE6E9AE110B}.Release|Any CPU.Build.0 = Release|Any CPU
+		{D9B0C55E-67C9-4775-9139-5DE6E9AE110B}.Release|x64.ActiveCfg = Release|Any CPU
+		{D9B0C55E-67C9-4775-9139-5DE6E9AE110B}.Release|x64.Build.0 = Release|Any CPU
+		{D9B0C55E-67C9-4775-9139-5DE6E9AE110B}.Release|x86.ActiveCfg = Release|Any CPU
+		{D9B0C55E-67C9-4775-9139-5DE6E9AE110B}.Release|x86.Build.0 = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+EndGlobal

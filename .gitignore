@@ -9,3 +9,6 @@ params.cfg
 *.log
 .idea/
 .vscode/
+**/.dotnet-home/
+NewtonianCollimationAssistant/**/bin/
+NewtonianCollimationAssistant/**/obj/

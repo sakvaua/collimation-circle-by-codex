@@ -1,0 +1,40 @@
+<UserControl
+    x:Class="CollimationAssistant.NINAPlugin.Controls.ZoomableImageViewer"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Background="#111">
+    <Grid ClipToBounds="True">
+        <ScrollViewer
+            x:Name="Scroller"
+            Background="#111"
+            HorizontalScrollBarVisibility="Auto"
+            PreviewMouseWheel="OnPreviewMouseWheel"
+            VerticalScrollBarVisibility="Auto">
+            <Grid
+                x:Name="ImageSurface"
+                MouseLeave="OnImageMouseLeave"
+                MouseLeftButtonDown="OnImageMouseLeftButtonDown"
+                MouseLeftButtonUp="OnImageMouseLeftButtonUp"
+                MouseMove="OnImageMouseMove">
+                <Grid.LayoutTransform>
+                    <ScaleTransform
+                        ScaleX="{Binding Zoom, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                        ScaleY="{Binding Zoom, RelativeSource={RelativeSource AncestorType=UserControl}}" />
+                </Grid.LayoutTransform>
+                <Image
+                    RenderOptions.BitmapScalingMode="NearestNeighbor"
+                    Source="{Binding Source, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                    Stretch="None" />
+                <Image
+                    Opacity="{Binding HeatmapOpacity, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                    RenderOptions.BitmapScalingMode="NearestNeighbor"
+                    Source="{Binding HeatmapSource, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                    Stretch="None" />
+                <Image
+                    RenderOptions.BitmapScalingMode="NearestNeighbor"
+                    Source="{Binding AnnotationSource, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                    Stretch="None" />
+            </Grid>
+        </ScrollViewer>
+    </Grid>
+</UserControl>
