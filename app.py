@@ -9,10 +9,11 @@ from pathlib import Path
 from threading import Lock
 from typing import Optional
 
-from PySide6.QtCore import QPoint, QPointF, Qt, QThread, Signal
+from PySide6.QtCore import QPoint, QPointF, Qt, QThread, Signal, Slot
 from PySide6.QtGui import QAction, QColor, QImage, QKeySequence, QPainter, QPen, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QColorDialog,
     QDoubleSpinBox,
     QFileDialog,
@@ -57,12 +58,17 @@ class SpiderVanes:
 class CameraSettings:
     gain: float = 0.0
     exposure: float = 10000.0
+    binning2: bool = False
+    backend: str = ""
+    ascom_driver_id: str = ""
 
 
 @dataclass
 class Profile:
     center_x: float = 640.0
     center_y: float = 360.0
+    center_image_on_reticle: bool = False
+    center_reticle_visible: bool = True
     overlay_opacity: float = 1.0
     circles: list[CircleOverlay] = field(default_factory=list)
     spider: SpiderVanes = field(default_factory=SpiderVanes)
@@ -72,6 +78,7 @@ class Profile:
 class FrameSource(QThread):
     frame_ready = Signal(QImage)
     status = Signal(str)
+    capabilities = Signal(object)
 
     def __init__(self, camera_settings: Optional[CameraSettings] = None) -> None:
         super().__init__()
@@ -79,9 +86,15 @@ class FrameSource(QThread):
         self._camera_settings = camera_settings or CameraSettings()
         self._camera_settings_dirty = True
 
-    def set_camera_parameters(self, gain: float, exposure: float) -> None:
+    def set_camera_parameters(self, gain: float, exposure: float, binning2: bool = False) -> None:
         with self._camera_lock:
-            self._camera_settings = CameraSettings(gain=gain, exposure=exposure)
+            self._camera_settings = CameraSettings(
+                gain=gain,
+                exposure=exposure,
+                binning2=binning2,
+                backend=self._camera_settings.backend,
+                ascom_driver_id=self._camera_settings.ascom_driver_id,
+            )
             self._camera_settings_dirty = True
 
     def _take_camera_parameters(self) -> Optional[CameraSettings]:
@@ -89,16 +102,25 @@ class FrameSource(QThread):
             if not self._camera_settings_dirty:
                 return None
             self._camera_settings_dirty = False
-            return CameraSettings(gain=self._camera_settings.gain, exposure=self._camera_settings.exposure)
+            return CameraSettings(
+                gain=self._camera_settings.gain,
+                exposure=self._camera_settings.exposure,
+                binning2=self._camera_settings.binning2,
+                backend=self._camera_settings.backend,
+                ascom_driver_id=self._camera_settings.ascom_driver_id,
+            )
 
     def stop(self) -> None:
         self.requestInterruption()
         self.wait(1500)
 
+    def emit_status(self, message: str) -> None:
+        self.status.emit(message)
+
 
 class FallbackFrameSource(FrameSource):
     def run(self) -> None:
-        self.status.emit("OpenCV not installed. Showing generated fallback frame.")
+        self.emit_status("OpenCV not installed. Showing generated fallback frame.")
         tick = 0
         while not self.isInterruptionRequested():
             image = QImage(1280, 720, QImage.Format.Format_RGB888)
@@ -131,21 +153,21 @@ class OpenCVCameraSource(FrameSource):
         try:
             import cv2
         except Exception as exc:
-            self.status.emit(f"OpenCV unavailable: {exc}")
+            self.emit_status(f"OpenCV unavailable: {exc}")
             return
 
         cap = cv2.VideoCapture(self.index, cv2.CAP_DSHOW)
         if not cap.isOpened():
-            self.status.emit(f"Could not open webcam index {self.index}.")
+            self.emit_status(f"Could not open webcam index {self.index}.")
             return
 
-        self.status.emit(f"Webcam {self.index} active.")
+        self.emit_status(f"Webcam {self.index} active.")
         while not self.isInterruptionRequested():
             settings = self._take_camera_parameters()
             if settings is not None:
                 cap.set(cv2.CAP_PROP_GAIN, settings.gain)
                 cap.set(cv2.CAP_PROP_EXPOSURE, settings.exposure)
-                self.status.emit(f"Webcam {self.index} active. Gain {settings.gain:g}, exposure {settings.exposure:g}.")
+                self.emit_status(f"Webcam {self.index} active. Gain {settings.gain:g}, exposure {settings.exposure:g}.")
             ok, frame = cap.read()
             if not ok:
                 time.sleep(0.05)
@@ -165,7 +187,7 @@ class BaslerCameraSource(FrameSource):
         try:
             from pypylon import pylon
         except Exception as exc:
-            self.status.emit(f"pypylon unavailable: {exc}")
+            self.emit_status(f"pypylon unavailable: {exc}")
             return
 
         camera = None
@@ -176,7 +198,7 @@ class BaslerCameraSource(FrameSource):
             converter.OutputPixelFormat = pylon.PixelType_RGB8packed
             converter.OutputBitAlignment = pylon.OutputBitAlignment_MsbAligned
             camera.StartGrabbing(pylon.GrabStrategy_LatestImageOnly)
-            self.status.emit(f"Basler active: {camera.GetDeviceInfo().GetModelName()}")
+            self.emit_status(f"Basler active: {camera.GetDeviceInfo().GetModelName()}")
 
             while not self.isInterruptionRequested() and camera.IsGrabbing():
                 settings = self._take_camera_parameters()
@@ -192,7 +214,7 @@ class BaslerCameraSource(FrameSource):
                 self.frame_ready.emit(image)
                 grab.Release()
         except Exception as exc:
-            self.status.emit(f"Basler error: {exc}")
+            self.emit_status(f"Basler error: {exc}")
         finally:
             if camera is not None and camera.IsOpen():
                 camera.Close()
@@ -223,7 +245,7 @@ class BaslerCameraSource(FrameSource):
             messages.append(f"exposure not applied: {exc}")
 
         if messages:
-            self.status.emit(f"Basler active. {', '.join(messages)}.")
+            self.emit_status(f"Basler active. {', '.join(messages)}.")
 
     def _set_enum_off(self, node_map, genicam, name: str) -> None:
         node = node_map.GetNode(name)
@@ -271,6 +293,342 @@ class BaslerCameraSource(FrameSource):
             return False
 
 
+class ASCOMCameraSource(FrameSource):
+    def __init__(self, driver_id: str, camera_settings: Optional[CameraSettings] = None) -> None:
+        super().__init__(camera_settings)
+        self.driver_id = driver_id
+        self._exposure_seconds = max(0.001, (camera_settings or CameraSettings()).exposure / 1_000_000)
+        self._supports_2x_binning = False
+        self._binning2 = bool((camera_settings or CameraSettings()).binning2)
+        self._binning_changed_at = 0.0
+
+    def run(self) -> None:
+        try:
+            import pythoncom
+            import win32com.client
+        except Exception as exc:
+            self.emit_status(f"ASCOM unavailable: install pywin32. {exc}")
+            return
+
+        camera = None
+        pythoncom.CoInitialize()
+        try:
+            camera = win32com.client.Dispatch(self.driver_id)
+            camera.Connected = True
+            name = self._read_property(camera, "Name", self.driver_id)
+            self._supports_2x_binning = self._ascom_supports_2x_binning(camera)
+            self.capabilities.emit({"ascom_binning2_available": self._supports_2x_binning})
+            self._apply_ascom_binning(camera, False)
+            self.emit_status(f"ASCOM active: {name}")
+
+            while not self.isInterruptionRequested():
+                settings = self._take_camera_parameters()
+                if settings is not None:
+                    self._apply_ascom_settings(camera, settings)
+
+                exposure = self._bounded_exposure(camera, self._exposure_seconds)
+                try:
+                    camera.StartExposure(exposure, True)
+                except Exception as exc:
+                    self.emit_status(
+                        f"ASCOM exposure start failed after {self._binning_label()} binning, "
+                        f"{exposure:.4f} s: {self._format_exception(exc)}; "
+                        f"{self._ascom_camera_debug(camera)}"
+                    )
+                    time.sleep(0.2)
+                    continue
+
+                started_at = time.monotonic()
+                timeout_at = started_at + self._ascom_frame_timeout(exposure)
+                while not self.isInterruptionRequested():
+                    settings = self._take_camera_parameters()
+                    if settings is not None:
+                        previous_exposure = self._exposure_seconds
+                        previous_binning = self._binning2
+                        self._apply_ascom_settings(camera, settings)
+                        if abs(previous_exposure - self._exposure_seconds) > 0.000001 or previous_binning != self._binning2:
+                            self._stop_ascom_exposure(camera)
+                            break
+                    if bool(camera.ImageReady):
+                        break
+                    if self._binning2 and time.monotonic() > timeout_at:
+                        self._handle_ascom_timeout(camera, exposure)
+                        break
+                    time.sleep(0.001)
+
+                if self.isInterruptionRequested():
+                    self._stop_ascom_exposure(camera)
+                    break
+                if not bool(camera.ImageReady):
+                    continue
+
+                try:
+                    image = self._image_array_to_qimage(
+                        camera.ImageArray,
+                        int(self._read_property(camera, "CameraXSize", 0)),
+                        int(self._read_property(camera, "CameraYSize", 0)),
+                    )
+                except Exception as exc:
+                    self.emit_status(f"ASCOM frame conversion failed: {exc}")
+                    time.sleep(0.05)
+                    continue
+                self.frame_ready.emit(image)
+        except Exception as exc:
+            self.emit_status(f"ASCOM error: {exc}")
+        finally:
+            if camera is not None:
+                self._stop_ascom_exposure(camera)
+                try:
+                    camera.Connected = False
+                except Exception:
+                    pass
+            pythoncom.CoUninitialize()
+
+    def _apply_ascom_settings(self, camera, settings: CameraSettings) -> None:
+        messages = []
+        self._exposure_seconds = max(0.001, settings.exposure / 1_000_000)
+        binning_message = self._apply_ascom_binning(camera, settings.binning2)
+        try:
+            gain = self._bounded_gain(camera, settings.gain)
+            camera.Gain = int(round(gain))
+            if abs(gain - settings.gain) > 0.000001:
+                messages.append(f"gain {gain:g} (clamped from {settings.gain:g})")
+            else:
+                messages.append(f"gain {gain:g}")
+        except Exception as exc:
+            messages.append(f"gain not applied: {exc}")
+        messages.append(f"exposure {self._exposure_seconds:.4f} s")
+        if binning_message:
+            messages.append(binning_message)
+        self.emit_status(f"ASCOM active. {', '.join(messages)}.")
+
+    def _set_ascom_number(self, camera, name: str, value: float) -> None:
+        try:
+            setattr(camera, name, value)
+        except TypeError:
+            setattr(camera, name, int(round(value)))
+
+    def _bounded_exposure(self, camera, exposure_seconds: float) -> float:
+        minimum = self._read_property(camera, "ExposureMin", None)
+        maximum = self._read_property(camera, "ExposureMax", None)
+        if minimum is not None:
+            exposure_seconds = max(float(minimum), exposure_seconds)
+        if maximum is not None:
+            exposure_seconds = min(float(maximum), exposure_seconds)
+        return max(0.001, exposure_seconds)
+
+    def _bounded_gain(self, camera, gain: float) -> float:
+        minimum = self._read_property(camera, "GainMin", None)
+        maximum = self._read_property(camera, "GainMax", None)
+        if minimum is None or maximum is None:
+            gains = self._read_property(camera, "Gains", None)
+            gains_count = self._collection_count(gains)
+            if gains_count:
+                minimum = 0
+                maximum = gains_count - 1
+        if minimum is not None:
+            gain = max(float(minimum), gain)
+        if maximum is not None:
+            gain = min(float(maximum), gain)
+        return gain
+
+    def _ascom_supports_2x_binning(self, camera) -> bool:
+        try:
+            return int(camera.MaxBinX) >= 2 and int(camera.MaxBinY) >= 2
+        except Exception:
+            return False
+
+    def _apply_ascom_binning(self, camera, requested_binning2: bool) -> str:
+        if requested_binning2 and not self._supports_2x_binning:
+            requested_binning2 = False
+        bin_value = 2 if requested_binning2 else 1
+        try:
+            current_binx = int(self._read_property(camera, "BinX", bin_value))
+            current_biny = int(self._read_property(camera, "BinY", bin_value))
+            if current_binx == bin_value and current_biny == bin_value:
+                self._binning2 = requested_binning2
+                return ""
+            self._stop_ascom_exposure(camera)
+            if int(self._read_property(camera, "BinX", bin_value)) != bin_value:
+                camera.BinX = bin_value
+            if int(self._read_property(camera, "BinY", bin_value)) != bin_value:
+                camera.BinY = bin_value
+            self._reset_ascom_roi(camera, bin_value)
+            self._binning2 = requested_binning2
+            self._binning_changed_at = time.monotonic()
+            return f"{'2x' if requested_binning2 else '1x'} binning; {self._ascom_camera_debug(camera)}"
+        except Exception as exc:
+            self._binning2 = False
+            try:
+                camera.BinX = 1
+                camera.BinY = 1
+                self._reset_ascom_roi(camera, 1)
+            except Exception:
+                pass
+            return f"binning not applied: {self._format_exception(exc)}"
+
+    def _read_property(self, obj, name: str, default):
+        try:
+            return getattr(obj, name)
+        except Exception:
+            return default
+
+    def _collection_count(self, collection) -> Optional[int]:
+        if collection is None:
+            return None
+        try:
+            return len(collection)
+        except Exception:
+            pass
+        try:
+            return int(collection.Count)
+        except Exception:
+            pass
+        try:
+            return len(list(collection))
+        except Exception:
+            return None
+
+    def _handle_ascom_timeout(self, camera, exposure: float) -> None:
+        self._stop_ascom_exposure(camera)
+        if self._binning2:
+            self._reset_ascom_roi(camera, 2)
+            self.emit_status(f"ASCOM frame timed out after {exposure:.4f} s; retrying 2x2 binned ROI; {self._ascom_camera_debug(camera)}")
+            return
+        self.emit_status(f"ASCOM frame timed out after {exposure:.4f} s; exposure aborted.")
+
+    def _abort_ascom_exposure(self, camera) -> None:
+        try:
+            camera.AbortExposure()
+        except Exception:
+            pass
+
+    def _stop_ascom_exposure_command(self, camera) -> None:
+        try:
+            camera.StopExposure()
+        except Exception:
+            pass
+
+    def _stop_ascom_exposure(self, camera) -> None:
+        try:
+            if bool(self._read_property(camera, "CameraState", 0)):
+                self._abort_ascom_exposure(camera)
+                self._stop_ascom_exposure_command(camera)
+        except Exception:
+            self._abort_ascom_exposure(camera)
+            self._stop_ascom_exposure_command(camera)
+        for _ in range(100):
+            try:
+                if int(self._read_property(camera, "CameraState", 0)) == 0:
+                    return
+            except Exception:
+                return
+            time.sleep(0.01)
+
+    def _reset_ascom_roi(self, camera, bin_value: int) -> None:
+        full_width = self._read_property(camera, "CameraXSize", None)
+        full_height = self._read_property(camera, "CameraYSize", None)
+        if full_width is None or full_height is None:
+            return
+        width = max(1, int(full_width) // max(1, bin_value))
+        height = max(1, int(full_height) // max(1, bin_value))
+        try:
+            camera.StartX = 0
+        except Exception:
+            pass
+        try:
+            camera.StartY = 0
+        except Exception:
+            pass
+        try:
+            camera.NumX = width
+        except Exception:
+            pass
+        try:
+            camera.NumY = height
+        except Exception:
+            pass
+
+    def _binning_label(self) -> str:
+        return "2x2" if self._binning2 else "1x1"
+
+    def _ascom_frame_timeout(self, exposure: float) -> float:
+        base_timeout = max(exposure + 5.0, exposure * 3.0, 2.0)
+        if self._binning2 and time.monotonic() - self._binning_changed_at < 30:
+            return max(base_timeout, 20.0)
+        return base_timeout
+
+    def _ascom_camera_debug(self, camera) -> str:
+        fields = [
+            "BinX",
+            "BinY",
+            "MaxBinX",
+            "MaxBinY",
+            "StartX",
+            "StartY",
+            "NumX",
+            "NumY",
+            "CameraXSize",
+            "CameraYSize",
+            "CameraState",
+            "ImageReady",
+        ]
+        parts = []
+        for field in fields:
+            value = self._read_property(camera, field, None)
+            if value is not None:
+                parts.append(f"{field}={value}")
+        return ", ".join(parts) if parts else "no ASCOM camera debug properties available"
+
+    def _format_exception(self, exc: Exception) -> str:
+        text = str(exc).strip()
+        if text:
+            return text
+        return exc.__class__.__name__
+
+    def _image_array_to_qimage(self, data, width: int, height: int) -> QImage:
+        try:
+            import numpy as np
+        except Exception as exc:
+            raise RuntimeError(f"numpy unavailable: {exc}") from exc
+
+        arr = np.asarray(data)
+        if arr.ndim == 3:
+            arr = arr[:, :, :3]
+            if arr.shape[0] == 3 and arr.shape[-1] != 3:
+                arr = np.moveaxis(arr, 0, -1)
+            arr = self._normalize_to_uint8(arr)
+            arr = np.ascontiguousarray(arr)
+            h, w, channels = arr.shape
+            return QImage(arr.data, w, h, channels * w, QImage.Format.Format_RGB888).copy()
+
+        if arr.ndim != 2:
+            raise RuntimeError(f"unsupported ASCOM image dimensions: {arr.shape}")
+        if width > 0 and height > 0 and arr.shape == (width, height):
+            arr = arr.T
+        arr = self._normalize_to_uint8(arr)
+        arr = np.ascontiguousarray(arr)
+        h, w = arr.shape
+        return QImage(arr.data, w, h, w, QImage.Format.Format_Grayscale8).copy()
+
+    def _normalize_to_uint8(self, arr):
+        import numpy as np
+
+        arr = np.asarray(arr)
+        if arr.dtype == np.uint8:
+            return arr
+        arr = arr.astype(np.float32)
+        finite = np.isfinite(arr)
+        if not finite.any():
+            return np.zeros(arr.shape, dtype=np.uint8)
+        minimum = float(arr[finite].min())
+        maximum = float(arr[finite].max())
+        if maximum <= minimum:
+            return np.zeros(arr.shape, dtype=np.uint8)
+        arr = (arr - minimum) * (255.0 / (maximum - minimum))
+        return np.clip(arr, 0, 255).astype(np.uint8)
+
+
 class VideoCanvas(QWidget):
     selection_changed = Signal()
 
@@ -281,6 +639,8 @@ class VideoCanvas(QWidget):
         self.frame: Optional[QImage] = None
         self.center_x = 640.0
         self.center_y = 360.0
+        self.center_image_on_reticle = False
+        self.center_reticle_visible = True
         self.overlay_opacity = 1.0
         self.circles: list[CircleOverlay] = []
         self.spider = SpiderVanes()
@@ -307,6 +667,13 @@ class VideoCanvas(QWidget):
         self.offset = QPointF(
             (self.width() - self.frame.width() * self.scale) / 2,
             (self.height() - self.frame.height() * self.scale) / 2,
+        )
+        self.update()
+
+    def center_view_on_reticle(self) -> None:
+        self.offset = QPointF(
+            self.width() / 2 - self.center_x * self.scale,
+            self.height() / 2 - self.center_y * self.scale,
         )
         self.update()
 
@@ -338,21 +705,27 @@ class VideoCanvas(QWidget):
             painter.setPen(QPen(color, max(circle.thickness / self.scale, 0.5)))
             center = QPointF(self.center_x, self.center_y)
             painter.drawEllipse(center, circle.radius, circle.radius)
-            painter.drawLine(QPointF(self.center_x - 8 / self.scale, self.center_y), QPointF(self.center_x + 8 / self.scale, self.center_y))
-            painter.drawLine(QPointF(self.center_x, self.center_y - 8 / self.scale), QPointF(self.center_x, self.center_y + 8 / self.scale))
+        self._draw_center_reticle(painter)
         painter.restore()
 
         painter.setPen(QColor("#d5d7dc"))
         painter.drawText(12, self.height() - 14, f"Zoom {self.scale:.2f}x")
 
+    def _draw_center_reticle(self, painter: QPainter) -> None:
+        if not self.center_reticle_visible:
+            return
+        painter.setPen(QPen(QColor("#ffffff"), max(1.5 / self.scale, 0.5)))
+        painter.drawLine(QPointF(self.center_x - 8 / self.scale, self.center_y), QPointF(self.center_x + 8 / self.scale, self.center_y))
+        painter.drawLine(QPointF(self.center_x, self.center_y - 8 / self.scale), QPointF(self.center_x, self.center_y + 8 / self.scale))
+
     def wheelEvent(self, event) -> None:
-        old_world = self.screen_to_world(event.position())
+        old_world = QPointF(self.center_x, self.center_y) if self.center_image_on_reticle else self.screen_to_world(event.position())
         factor = 1.15 if event.angleDelta().y() > 0 else 1 / 1.15
         self.scale = max(0.05, min(20.0, self.scale * factor))
-        self.offset = QPointF(
-            event.position().x() - old_world.x() * self.scale,
-            event.position().y() - old_world.y() * self.scale,
-        )
+        if self.center_image_on_reticle:
+            self.center_view_on_reticle()
+            return
+        self.offset = QPointF(event.position().x() - old_world.x() * self.scale, event.position().y() - old_world.y() * self.scale)
         self.update()
 
     def mousePressEvent(self, event) -> None:
@@ -360,7 +733,6 @@ class VideoCanvas(QWidget):
         self._last_pos = event.pos()
         if event.button() == Qt.MouseButton.LeftButton:
             self._dragging_center = True
-            self._move_center_to(event.pos())
         elif event.button() in (Qt.MouseButton.MiddleButton, Qt.MouseButton.RightButton):
             self._panning = True
 
@@ -368,7 +740,14 @@ class VideoCanvas(QWidget):
         if self._last_pos is None:
             return
         if self._dragging_center:
-            self._move_center_to(event.pos())
+            delta = event.pos() - self._last_pos
+            self.center_x += delta.x() / self.scale
+            self.center_y += delta.y() / self.scale
+            self.selection_changed.emit()
+            if self.center_image_on_reticle:
+                self.center_view_on_reticle()
+            else:
+                self.update()
         elif self._panning:
             delta = event.pos() - self._last_pos
             self.offset += QPointF(delta.x(), delta.y())
@@ -409,13 +788,6 @@ class VideoCanvas(QWidget):
         self.selection_changed.emit()
         self.update()
 
-    def _move_center_to(self, pos: QPoint) -> None:
-        world = self.screen_to_world(pos)
-        self.center_x = world.x()
-        self.center_y = world.y()
-        self.selection_changed.emit()
-        self.update()
-
     def _draw_spider(self, painter: QPainter) -> None:
         if not self.spider.enabled or self.spider.vane_count <= 0:
             return
@@ -446,15 +818,23 @@ class MainWindow(QMainWindow):
         self.source: Optional[FrameSource] = None
         self.camera_settings = CameraSettings()
         self._syncing_camera_controls = False
+        self._binning2_available = False
 
         self.list_widget = QListWidget()
         self.list_widget.currentRowChanged.connect(self.select_circle)
+        self.list_widget.itemChanged.connect(self.circle_visibility_changed)
 
         self.gain_spin, self.gain_slider, gain_control = self._camera_control(0, 100, 0.1)
         self.exposure_spin, self.exposure_slider, exposure_control = self._camera_control(0, 100000, 1)
+        self.binning2_check = QCheckBox("2x binning")
+        self.binning2_check.setVisible(False)
+        self.binning2_check.stateChanged.connect(self.apply_camera_editor)
 
         self.center_x_spin = self._float_spin(-100000, 100000, 1)
         self.center_y_spin = self._float_spin(-100000, 100000, 1)
+        self.center_image_check = QCheckBox("Center image on reticle")
+        self.center_reticle_visible_check = QCheckBox("Show center reticle")
+        self.spider_visible_check = QCheckBox("Show spider vanes")
         self.opacity_spin = self._float_spin(0, 1, 0.05)
         self.spider_count_spin = self._float_spin(0, 16, 1)
         self.spider_angle_spin = self._float_spin(-360, 360, 1)
@@ -479,6 +859,9 @@ class MainWindow(QMainWindow):
             self.spider_thickness_spin,
         ):
             spin.valueChanged.connect(self.apply_global_editor)
+        self.center_image_check.stateChanged.connect(self.apply_global_editor)
+        self.center_reticle_visible_check.stateChanged.connect(self.apply_global_editor)
+        self.spider_visible_check.stateChanged.connect(self.apply_global_editor)
         self.spider_color_button.clicked.connect(self.pick_spider_color)
 
         self.label_edit.editingFinished.connect(self.apply_editor)
@@ -506,6 +889,9 @@ class MainWindow(QMainWindow):
         side_layout.addLayout(circle_form)
 
         global_form = QFormLayout()
+        global_form.addRow("", self.center_image_check)
+        global_form.addRow("", self.center_reticle_visible_check)
+        global_form.addRow("", self.spider_visible_check)
         global_form.addRow("Center X", self.center_x_spin)
         global_form.addRow("Center Y", self.center_y_spin)
         global_form.addRow("Transparency", self.opacity_spin)
@@ -521,6 +907,7 @@ class MainWindow(QMainWindow):
         camera_form = QFormLayout()
         camera_form.addRow("Gain", gain_control)
         camera_form.addRow("Exposure", exposure_control)
+        camera_form.addRow("", self.binning2_check)
         side_layout.addWidget(self._section_label("Camera"))
         side_layout.addLayout(camera_form)
         side_layout.addStretch(1)
@@ -539,7 +926,7 @@ class MainWindow(QMainWindow):
             self.add_circle()
         self.sync_global_editor()
         self.sync_camera_editor()
-        self.start_best_available_source()
+        self.start_last_camera_or_fallback()
 
     def _build_toolbar(self) -> None:
         toolbar = QToolBar("Main")
@@ -547,6 +934,7 @@ class MainWindow(QMainWindow):
         actions = [
             ("Webcam", self.start_webcam),
             ("Basler", self.start_basler),
+            ("ASCOM", self.choose_ascom_camera),
             ("Fit", self.canvas.fit_to_view),
             ("Save", self.save_profile),
             ("Load", self.load_profile),
@@ -630,37 +1018,104 @@ class MainWindow(QMainWindow):
         slider.valueChanged.connect(slider_changed)
         return spin, slider, container
 
-    def start_best_available_source(self) -> None:
-        try:
-            import cv2  # noqa: F401
-        except Exception:
-            self.start_fallback_frame()
-        else:
-            self.start_webcam()
-
-    def set_source(self, source: FrameSource) -> None:
+    def set_source(self, source: FrameSource, backend: str = "", ascom_driver_id: str = "") -> None:
         if self.source is not None:
             self.source.stop()
+        self.set_binning_control_available(False)
+        self.canvas.frame = None
         self.source = source
+        if backend:
+            self.camera_settings.backend = backend
+            if backend != "ascom":
+                self.camera_settings.ascom_driver_id = ""
+        if ascom_driver_id:
+            self.camera_settings.ascom_driver_id = ascom_driver_id
         source.frame_ready.connect(self.canvas.set_frame)
-        source.status.connect(self.status.setText)
-        source.set_camera_parameters(self.camera_settings.gain, self.camera_settings.exposure)
+        source.status.connect(self.set_status)
+        source.capabilities.connect(self.apply_camera_capabilities)
+        source.set_camera_parameters(
+            self.camera_settings.gain,
+            self.camera_settings.exposure,
+            self.camera_settings.binning2,
+        )
         source.start()
 
     def start_webcam(self) -> None:
-        self.set_source(OpenCVCameraSource(0, self.camera_settings))
+        self.set_source(OpenCVCameraSource(0, self.camera_settings), "webcam")
 
     def start_basler(self) -> None:
-        self.set_source(BaslerCameraSource(self.camera_settings))
+        self.set_source(BaslerCameraSource(self.camera_settings), "basler")
+
+    def choose_ascom_camera(self) -> None:
+        try:
+            import pythoncom
+            import win32com.client
+        except Exception as exc:
+            QMessageBox.critical(self, "ASCOM unavailable", f"Install pywin32 and ASCOM Platform first.\n\n{exc}")
+            return
+
+        pythoncom.CoInitialize()
+        try:
+            chooser = win32com.client.Dispatch("ASCOM.Utilities.Chooser")
+            chooser.DeviceType = "Camera"
+            driver_id = chooser.Choose("")
+        except Exception as exc:
+            QMessageBox.critical(self, "ASCOM chooser failed", str(exc))
+            return
+        finally:
+            pythoncom.CoUninitialize()
+
+        if not driver_id:
+            return
+        self.set_source(ASCOMCameraSource(driver_id, self.camera_settings), "ascom", driver_id)
 
     def start_fallback_frame(self) -> None:
-        self.set_source(FallbackFrameSource())
+        self.set_source(FallbackFrameSource(), "")
+
+    def start_last_camera_or_fallback(self) -> None:
+        backend = self.camera_settings.backend
+        if backend == "webcam":
+            self.start_webcam()
+        elif backend == "basler":
+            self.start_basler()
+        elif backend == "ascom" and self.camera_settings.ascom_driver_id:
+            self.set_source(
+                ASCOMCameraSource(self.camera_settings.ascom_driver_id, self.camera_settings),
+                "ascom",
+                self.camera_settings.ascom_driver_id,
+            )
+        else:
+            self.start_fallback_frame()
+
+    def apply_camera_capabilities(self, capabilities: object) -> None:
+        if not isinstance(capabilities, dict):
+            return
+        self.set_binning_control_available(bool(capabilities.get("ascom_binning2_available", False)))
+
+    @Slot(str)
+    def set_status(self, message: str) -> None:
+        print(message, flush=True)
+        self.status.setText(message)
+
+    def set_binning_control_available(self, available: bool) -> None:
+        self._binning2_available = available
+        self.binning2_check.blockSignals(True)
+        self.binning2_check.setVisible(available)
+        if not available and self.camera_settings.binning2:
+            self.camera_settings.binning2 = False
+            self.binning2_check.setChecked(False)
+        else:
+            self.binning2_check.setChecked(self.camera_settings.binning2)
+        self.binning2_check.blockSignals(False)
 
     def nudge_center(self, dx: float, dy: float) -> None:
         self.canvas.center_x += dx
         self.canvas.center_y += dy
         self.sync_global_editor()
-        self.canvas.update()
+        if self.canvas.center_image_on_reticle:
+            self.canvas.center_view_on_reticle()
+        else:
+            self.canvas.update()
 
     def adjust_selected_radius(self, delta: float) -> None:
         row = self.canvas.selected_index
@@ -691,11 +1146,22 @@ class MainWindow(QMainWindow):
         current = self.list_widget.currentRow()
         self.list_widget.blockSignals(True)
         self.list_widget.clear()
-        for circle in self.canvas.circles:
-            self.list_widget.addItem(QListWidgetItem(circle.label))
+        for index, circle in enumerate(self.canvas.circles):
+            item = QListWidgetItem(circle.label)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked if circle.visible else Qt.CheckState.Unchecked)
+            item.setData(Qt.ItemDataRole.UserRole, index)
+            self.list_widget.addItem(item)
         self.list_widget.blockSignals(False)
         if self.canvas.circles:
             self.list_widget.setCurrentRow(max(0, min(current, len(self.canvas.circles) - 1)))
+
+    def circle_visibility_changed(self, item: QListWidgetItem) -> None:
+        index = item.data(Qt.ItemDataRole.UserRole)
+        if index is None or index < 0 or index >= len(self.canvas.circles):
+            return
+        self.canvas.circles[index].visible = item.checkState() == Qt.CheckState.Checked
+        self.canvas.update()
 
     def select_circle(self, row: int) -> None:
         self.canvas.selected_index = row
@@ -720,6 +1186,9 @@ class MainWindow(QMainWindow):
 
     def sync_global_editor(self) -> None:
         widgets = (
+            self.center_image_check,
+            self.center_reticle_visible_check,
+            self.spider_visible_check,
             self.center_x_spin,
             self.center_y_spin,
             self.opacity_spin,
@@ -732,6 +1201,9 @@ class MainWindow(QMainWindow):
         )
         for widget in widgets:
             widget.blockSignals(True)
+        self.center_image_check.setChecked(self.canvas.center_image_on_reticle)
+        self.center_reticle_visible_check.setChecked(self.canvas.center_reticle_visible)
+        self.spider_visible_check.setChecked(self.canvas.spider.enabled)
         self.center_x_spin.setValue(self.canvas.center_x)
         self.center_y_spin.setValue(self.canvas.center_y)
         self.opacity_spin.setValue(self.canvas.overlay_opacity)
@@ -745,17 +1217,29 @@ class MainWindow(QMainWindow):
             widget.blockSignals(False)
 
     def apply_global_editor(self) -> None:
+        old_center_x = self.canvas.center_x
+        old_center_y = self.canvas.center_y
         self.canvas.center_x = self.center_x_spin.value()
         self.canvas.center_y = self.center_y_spin.value()
+        was_centering = self.canvas.center_image_on_reticle
+        self.canvas.center_image_on_reticle = self.center_image_check.isChecked()
+        self.canvas.center_reticle_visible = self.center_reticle_visible_check.isChecked()
         self.canvas.overlay_opacity = self.opacity_spin.value()
         vane_count = int(self.spider_count_spin.value())
-        self.canvas.spider.enabled = vane_count > 0
+        self.canvas.spider.enabled = self.spider_visible_check.isChecked() and vane_count > 0
         self.canvas.spider.vane_count = max(1, vane_count)
         self.canvas.spider.angle_degrees = self.spider_angle_spin.value()
         self.canvas.spider.length = self.spider_length_spin.value()
         self.canvas.spider.gap_radius = self.spider_gap_spin.value()
         self.canvas.spider.thickness = self.spider_thickness_spin.value()
-        self.canvas.update()
+        if self.canvas.center_image_on_reticle and (
+            not was_centering
+            or old_center_x != self.canvas.center_x
+            or old_center_y != self.canvas.center_y
+        ):
+            self.canvas.center_view_on_reticle()
+        else:
+            self.canvas.update()
 
     def sync_camera_editor(self) -> None:
         controls = (
@@ -763,6 +1247,7 @@ class MainWindow(QMainWindow):
             self.gain_slider,
             self.exposure_spin,
             self.exposure_slider,
+            self.binning2_check,
         )
         self._syncing_camera_controls = True
         for control in controls:
@@ -771,15 +1256,23 @@ class MainWindow(QMainWindow):
         self.gain_slider.setValue(int(round(self.camera_settings.gain * self.gain_slider.property("scale"))))
         self.exposure_spin.setValue(self.camera_settings.exposure)
         self.exposure_slider.setValue(int(round(self.camera_settings.exposure * self.exposure_slider.property("scale"))))
+        self.binning2_check.setChecked(self.camera_settings.binning2)
         for control in controls:
             control.blockSignals(False)
         self._syncing_camera_controls = False
 
-    def apply_camera_editor(self) -> None:
+    def apply_camera_editor(self, *_) -> None:
+        if self._syncing_camera_controls:
+            return
         self.camera_settings.gain = self.gain_spin.value()
         self.camera_settings.exposure = self.exposure_spin.value()
+        self.camera_settings.binning2 = self._binning2_available and self.binning2_check.isChecked()
         if self.source is not None:
-            self.source.set_camera_parameters(self.camera_settings.gain, self.camera_settings.exposure)
+            self.source.set_camera_parameters(
+                self.camera_settings.gain,
+                self.camera_settings.exposure,
+                self.camera_settings.binning2,
+            )
 
     def apply_editor(self) -> None:
         row = self.canvas.selected_index
@@ -815,6 +1308,8 @@ class MainWindow(QMainWindow):
         return {
             "center_x": self.canvas.center_x,
             "center_y": self.canvas.center_y,
+            "center_image_on_reticle": self.canvas.center_image_on_reticle,
+            "center_reticle_visible": self.canvas.center_reticle_visible,
             "overlay_opacity": self.canvas.overlay_opacity,
             "circles": [asdict(circle) for circle in self.canvas.circles],
             "spider": asdict(self.canvas.spider),
@@ -829,6 +1324,8 @@ class MainWindow(QMainWindow):
         elif raw_circles and "x" in raw_circles[0] and "y" in raw_circles[0]:
             self.canvas.center_x = float(raw_circles[0]["x"])
             self.canvas.center_y = float(raw_circles[0]["y"])
+        self.canvas.center_image_on_reticle = bool(data.get("center_image_on_reticle", False))
+        self.canvas.center_reticle_visible = bool(data.get("center_reticle_visible", True))
         self.canvas.overlay_opacity = float(data.get("overlay_opacity", 1.0))
 
         circles = []
@@ -864,9 +1361,9 @@ class MainWindow(QMainWindow):
         try:
             self.load_configuration_file(self.config_path)
         except Exception as exc:
-            self.status.setText(f"Could not load {self.config_path.name}: {exc}")
+            self.set_status(f"Could not load {self.config_path.name}: {exc}")
             return False
-        self.status.setText(f"Loaded {self.config_path.name}")
+        self.set_status(f"Loaded {self.config_path.name}")
         return True
 
     def save_profile(self) -> None:
@@ -874,7 +1371,7 @@ class MainWindow(QMainWindow):
         if not path:
             return
         self.save_configuration_file(Path(path))
-        self.status.setText(f"Saved {path}")
+        self.set_status(f"Saved {path}")
 
     def load_profile(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Load profile", "", "JSON (*.json)")
@@ -885,13 +1382,13 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.critical(self, "Could not load profile", str(exc))
             return
-        self.status.setText(f"Loaded {path}")
+        self.set_status(f"Loaded {path}")
 
     def closeEvent(self, event) -> None:
         try:
             self.save_configuration_file(self.config_path)
         except Exception as exc:
-            self.status.setText(f"Could not save {self.config_path.name}: {exc}")
+            self.set_status(f"Could not save {self.config_path.name}: {exc}")
         if self.source is not None:
             self.source.stop()
         super().closeEvent(event)
