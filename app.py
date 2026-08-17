@@ -10,11 +10,12 @@ from threading import Lock
 from typing import Optional
 
 from PySide6.QtCore import QPoint, QPointF, Qt, QThread, Signal, Slot
-from PySide6.QtGui import QAction, QColor, QImage, QKeySequence, QPainter, QPen, QShortcut
+from PySide6.QtGui import QAction, QColor, QImage, QKeySequence, QPainter, QPen, QPolygonF, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QColorDialog,
+    QDialog,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
@@ -67,6 +68,11 @@ class CameraSettings:
 class Profile:
     center_x: float = 640.0
     center_y: float = 360.0
+    camera_rotation_center_x: float = 640.0
+    camera_rotation_center_y: float = 360.0
+    center_offset_x: float = 0.0
+    center_offset_y: float = 0.0
+    has_camera_center_calibration: bool = False
     center_image_on_reticle: bool = False
     center_reticle_visible: bool = True
     overlay_opacity: float = 1.0
@@ -629,6 +635,246 @@ class ASCOMCameraSource(FrameSource):
         return np.clip(arr, 0, 255).astype(np.uint8)
 
 
+class RotationCenterCalibrator:
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self.prev_gray = None
+        self.prev_points = None
+        self.tracks: list[list[tuple[float, float]]] = []
+        self.completed_tracks: list[list[tuple[float, float]]] = []
+        self.frames = 0
+        self.last_status = "Ready."
+
+    def add_frame(self, image: QImage) -> str:
+        try:
+            import cv2
+            import numpy as np
+        except Exception as exc:
+            raise RuntimeError(f"OpenCV calibration dependencies unavailable: {exc}") from exc
+
+        gray = self._qimage_to_gray(image)
+        if self.prev_gray is None or self.prev_points is None:
+            points = cv2.goodFeaturesToTrack(
+                gray,
+                maxCorners=250,
+                qualityLevel=0.01,
+                minDistance=20,
+                blockSize=7,
+            )
+            if points is None or len(points) < 8:
+                self.last_status = "Not enough trackable features. Try a sharper or higher-contrast view."
+                return self.last_status
+            self.prev_gray = gray
+            self.prev_points = points.astype(np.float32)
+            self.tracks = [[(float(point[0][0]), float(point[0][1]))] for point in self.prev_points]
+            self.frames = 1
+            self.last_status = f"Tracking {len(self.tracks)} features. Rotate the camera slowly."
+            return self.last_status
+
+        next_points, status, _ = cv2.calcOpticalFlowPyrLK(
+            self.prev_gray,
+            gray,
+            self.prev_points,
+            None,
+            winSize=(21, 21),
+            maxLevel=3,
+            criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01),
+        )
+        if next_points is None or status is None:
+            self.last_status = "Feature tracking failed. Try restarting calibration."
+            return self.last_status
+
+        good_status = status.reshape(-1).astype(bool)
+        new_tracks = []
+        new_points = []
+        for track, point, good in zip(self.tracks, next_points.reshape(-1, 2), good_status):
+            if not good:
+                if len(track) >= 15:
+                    self.completed_tracks.append(track)
+                continue
+            x, y = float(point[0]), float(point[1])
+            if not np.isfinite(x) or not np.isfinite(y):
+                continue
+            track.append((x, y))
+            new_tracks.append(track)
+            new_points.append([[x, y]])
+
+        self.frames += 1
+        self.prev_gray = gray
+        if new_points:
+            self.prev_points = np.asarray(new_points, dtype=np.float32)
+            self.tracks = new_tracks
+        else:
+            self.prev_points = None
+            self.tracks = []
+
+        longest = max((len(track) for track in self.tracks), default=0)
+        self.last_status = (
+            f"Frames: {self.frames}. Active tracks: {len(self.tracks)}. "
+            f"Saved tracks: {len(self.completed_tracks)}. Longest active track: {longest} frames."
+        )
+        return self.last_status
+
+    def finish(self) -> dict:
+        import numpy as np
+
+        accepted = self._accepted_track_fits(min_track_length=15, min_coverage=1.0)
+        if len(accepted) < 3:
+            raise RuntimeError(
+                "Calibration needs at least 3 stable rotating feature tracks. "
+                "Try rotating more slowly, using more image contrast, or recording longer."
+            )
+
+        center_array = np.asarray([(item["center_x"], item["center_y"]) for item in accepted], dtype=np.float64)
+        median = np.median(center_array, axis=0)
+        distances = np.linalg.norm(center_array - median, axis=1)
+        median_distance = float(np.median(distances))
+        mad = float(np.median(np.abs(distances - median_distance)))
+        threshold = max(10.0, median_distance + 3 * max(mad, 1.0))
+        inliers = distances <= threshold
+        if int(inliers.sum()) < 3:
+            raise RuntimeError("Tracked feature centers disagree too much. Try repeating the calibration.")
+
+        inlier_centers = center_array[inliers]
+        inlier_residuals = np.asarray([item["rms"] for item in accepted], dtype=np.float64)[inliers]
+        inlier_radii = np.asarray([item["radius"] for item in accepted], dtype=np.float64)[inliers]
+        inlier_coverages = np.asarray([item["coverage"] for item in accepted], dtype=np.float64)[inliers]
+        return {
+            "x": float(inlier_centers[:, 0].mean()),
+            "y": float(inlier_centers[:, 1].mean()),
+            "tracks_used": int(inliers.sum()),
+            "tracks_total": len(accepted),
+            "mean_residual": float(inlier_residuals.mean()),
+            "mean_radius": float(inlier_radii.mean()),
+            "mean_coverage_degrees": float(np.degrees(inlier_coverages.mean())),
+            "frames": self.frames,
+        }
+
+    def preview(self, max_tracks: int = 12) -> dict:
+        import numpy as np
+
+        accepted = self._accepted_track_fits(min_track_length=10, min_coverage=0.35)
+        live_center = None
+        quality = None
+        if len(accepted) >= 3:
+            centers = np.asarray([(item["center_x"], item["center_y"]) for item in accepted], dtype=np.float64)
+            live_center = (float(np.median(centers[:, 0])), float(np.median(centers[:, 1])))
+            quality = {
+                "accepted_tracks": len(accepted),
+                "mean_residual": float(np.mean([item["rms"] for item in accepted])),
+                "mean_coverage_degrees": float(np.degrees(np.mean([item["coverage"] for item in accepted]))),
+            }
+
+        fit_by_id = {item["track_id"]: item for item in accepted}
+        preview_tracks = []
+        active_tracks = sorted(self.tracks, key=len, reverse=True)[:max_tracks]
+        for index, track in enumerate(active_tracks):
+            if len(track) < 2:
+                continue
+            fit = fit_by_id.get(id(track))
+            arc_points = []
+            if fit is not None:
+                arc_points = self._circle_arc_points(track, fit["center_x"], fit["center_y"], fit["radius"])
+            preview_tracks.append(
+                {
+                    "points": track[-120:],
+                    "arc_points": arc_points,
+                    "accepted": fit is not None,
+                    "rms": fit["rms"] if fit is not None else None,
+                    "length": len(track),
+                }
+            )
+
+        return {
+            "tracks": preview_tracks,
+            "center": live_center,
+            "quality": quality,
+            "frames": self.frames,
+            "active_tracks": len(self.tracks),
+            "saved_tracks": len(self.completed_tracks),
+        }
+
+    def _accepted_track_fits(self, min_track_length: int, min_coverage: float) -> list[dict]:
+        import numpy as np
+
+        centers = []
+        accepted = []
+        source_tracks = self.completed_tracks + self.tracks
+        for track in source_tracks:
+            if len(track) < min_track_length:
+                continue
+            points = np.asarray(track, dtype=np.float64)
+            displacement = np.linalg.norm(points - points[0], axis=1).max()
+            if displacement < 8:
+                continue
+            fit = self._fit_circle(points)
+            if fit is None:
+                continue
+            cx, cy, radius, rms = fit
+            if radius < 5 or rms > max(5.0, radius * 0.08):
+                continue
+            angles = np.unwrap(np.arctan2(points[:, 1] - cy, points[:, 0] - cx))
+            coverage = float(angles.max() - angles.min())
+            if coverage < min_coverage:
+                continue
+            centers.append((cx, cy))
+            accepted.append(
+                {
+                    "track_id": id(track),
+                    "center_x": cx,
+                    "center_y": cy,
+                    "radius": radius,
+                    "rms": rms,
+                    "coverage": coverage,
+                    "length": len(track),
+                }
+            )
+        return accepted
+
+    def _circle_arc_points(self, track: list[tuple[float, float]], cx: float, cy: float, radius: float) -> list[tuple[float, float]]:
+        import numpy as np
+
+        points = np.asarray(track, dtype=np.float64)
+        angles = np.unwrap(np.arctan2(points[:, 1] - cy, points[:, 0] - cx))
+        if len(angles) < 2:
+            return []
+        samples = np.linspace(float(angles.min()), float(angles.max()), min(120, max(24, len(track))))
+        return [(float(cx + np.cos(angle) * radius), float(cy + np.sin(angle) * radius)) for angle in samples]
+
+    def _fit_circle(self, points):
+        import numpy as np
+
+        x = points[:, 0]
+        y = points[:, 1]
+        matrix = np.column_stack((2 * x, 2 * y, np.ones_like(x)))
+        rhs = x * x + y * y
+        try:
+            cx, cy, c = np.linalg.lstsq(matrix, rhs, rcond=None)[0]
+        except Exception:
+            return None
+        radius_squared = c + cx * cx + cy * cy
+        if radius_squared <= 0:
+            return None
+        radius = float(np.sqrt(radius_squared))
+        distances = np.sqrt((x - cx) ** 2 + (y - cy) ** 2)
+        rms = float(np.sqrt(np.mean((distances - radius) ** 2)))
+        return float(cx), float(cy), radius, rms
+
+    def _qimage_to_gray(self, image: QImage):
+        import cv2
+        import numpy as np
+
+        rgb = image.convertToFormat(QImage.Format.Format_RGB888)
+        width = rgb.width()
+        height = rgb.height()
+        bytes_per_line = rgb.bytesPerLine()
+        arr = np.frombuffer(rgb.bits(), dtype=np.uint8).reshape((height, bytes_per_line))
+        arr = arr[:, : width * 3].reshape((height, width, 3))
+        return cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
+
+
 class VideoCanvas(QWidget):
     selection_changed = Signal()
 
@@ -639,11 +885,17 @@ class VideoCanvas(QWidget):
         self.frame: Optional[QImage] = None
         self.center_x = 640.0
         self.center_y = 360.0
+        self.camera_rotation_center_x = 640.0
+        self.camera_rotation_center_y = 360.0
+        self.center_offset_x = 0.0
+        self.center_offset_y = 0.0
+        self.has_camera_center_calibration = False
         self.center_image_on_reticle = False
         self.center_reticle_visible = True
         self.overlay_opacity = 1.0
         self.circles: list[CircleOverlay] = []
         self.spider = SpiderVanes()
+        self.calibration_preview: Optional[dict] = None
         self.selected_index = -1
         self.scale = 1.0
         self.offset = QPointF(0, 0)
@@ -654,9 +906,38 @@ class VideoCanvas(QWidget):
     def set_frame(self, frame: QImage) -> None:
         first = self.frame is None
         self.frame = frame
+        if first and not self.has_camera_center_calibration:
+            self.set_camera_rotation_center(frame.width() / 2, frame.height() / 2, calibrated=False, preserve_reticle=True)
         if first:
             self.fit_to_view()
         self.update()
+
+    def set_reticle_center(self, x: float, y: float) -> None:
+        self.center_x = x
+        self.center_y = y
+        self.center_offset_x = self.center_x - self.camera_rotation_center_x
+        self.center_offset_y = self.center_y - self.camera_rotation_center_y
+
+    def set_camera_rotation_center(self, x: float, y: float, calibrated: bool, preserve_reticle: bool = True) -> None:
+        old_center_x = self.center_x
+        old_center_y = self.center_y
+        self.camera_rotation_center_x = x
+        self.camera_rotation_center_y = y
+        self.has_camera_center_calibration = calibrated
+        if preserve_reticle:
+            self.center_offset_x = old_center_x - self.camera_rotation_center_x
+            self.center_offset_y = old_center_y - self.camera_rotation_center_y
+        self.center_x = self.camera_rotation_center_x + self.center_offset_x
+        self.center_y = self.camera_rotation_center_y + self.center_offset_y
+
+    def clear_camera_center_calibration(self) -> None:
+        if self.frame:
+            x = self.frame.width() / 2
+            y = self.frame.height() / 2
+        else:
+            x = 640.0
+            y = 360.0
+        self.set_camera_rotation_center(x, y, calibrated=False, preserve_reticle=True)
 
     def fit_to_view(self) -> None:
         if not self.frame or self.frame.isNull():
@@ -694,6 +975,7 @@ class VideoCanvas(QWidget):
         painter.scale(self.scale, self.scale)
         if self.frame:
             painter.drawImage(0, 0, self.frame)
+        self._draw_calibration_preview(painter)
         painter.setOpacity(max(0.0, min(1.0, self.overlay_opacity)))
         self._draw_spider(painter)
         for idx, circle in enumerate(self.circles):
@@ -710,6 +992,38 @@ class VideoCanvas(QWidget):
 
         painter.setPen(QColor("#d5d7dc"))
         painter.drawText(12, self.height() - 14, f"Zoom {self.scale:.2f}x")
+
+    def set_calibration_preview(self, preview: Optional[dict]) -> None:
+        self.calibration_preview = preview
+        self.update()
+
+    def _draw_calibration_preview(self, painter: QPainter) -> None:
+        if not self.calibration_preview:
+            return
+        preview = self.calibration_preview
+        track_pen = QPen(QColor(255, 198, 41, 210), max(1.5 / self.scale, 0.5))
+        accepted_track_pen = QPen(QColor(255, 235, 120, 230), max(2.0 / self.scale, 0.5))
+        fit_pen = QPen(QColor(78, 220, 125, 230), max(1.4 / self.scale, 0.5))
+        center_pen = QPen(QColor(0, 220, 255, 245), max(2.0 / self.scale, 0.5))
+
+        for track in preview.get("tracks", []):
+            points = track.get("points", [])
+            if len(points) >= 2:
+                painter.setPen(accepted_track_pen if track.get("accepted") else track_pen)
+                painter.drawPolyline(QPolygonF([QPointF(x, y) for x, y in points]))
+            arc_points = track.get("arc_points", [])
+            if len(arc_points) >= 2:
+                painter.setPen(fit_pen)
+                painter.drawPolyline(QPolygonF([QPointF(x, y) for x, y in arc_points]))
+
+        center = preview.get("center")
+        if center is not None:
+            x, y = center
+            size = 14 / self.scale
+            painter.setPen(center_pen)
+            painter.drawEllipse(QPointF(x, y), size, size)
+            painter.drawLine(QPointF(x - size * 1.4, y), QPointF(x + size * 1.4, y))
+            painter.drawLine(QPointF(x, y - size * 1.4), QPointF(x, y + size * 1.4))
 
     def _draw_center_reticle(self, painter: QPainter) -> None:
         if not self.center_reticle_visible:
@@ -741,8 +1055,7 @@ class VideoCanvas(QWidget):
             return
         if self._dragging_center:
             delta = event.pos() - self._last_pos
-            self.center_x += delta.x() / self.scale
-            self.center_y += delta.y() / self.scale
+            self.set_reticle_center(self.center_x + delta.x() / self.scale, self.center_y + delta.y() / self.scale)
             self.selection_changed.emit()
             if self.center_image_on_reticle:
                 self.center_view_on_reticle()
@@ -762,13 +1075,13 @@ class VideoCanvas(QWidget):
     def keyPressEvent(self, event) -> None:
         step = 10 if event.modifiers() & Qt.KeyboardModifier.ShiftModifier else 1
         if event.key() == Qt.Key.Key_Left:
-            self.center_x -= step
+            self.set_reticle_center(self.center_x - step, self.center_y)
         elif event.key() == Qt.Key.Key_Right:
-            self.center_x += step
+            self.set_reticle_center(self.center_x + step, self.center_y)
         elif event.key() == Qt.Key.Key_Up:
-            self.center_y -= step
+            self.set_reticle_center(self.center_x, self.center_y - step)
         elif event.key() == Qt.Key.Key_Down:
-            self.center_y += step
+            self.set_reticle_center(self.center_x, self.center_y + step)
         elif event.key() in (Qt.Key.Key_Plus, Qt.Key.Key_Equal):
             if self.selected_index < 0:
                 return
@@ -832,6 +1145,19 @@ class MainWindow(QMainWindow):
 
         self.center_x_spin = self._float_spin(-100000, 100000, 1)
         self.center_y_spin = self._float_spin(-100000, 100000, 1)
+        self.rotation_center_x_spin = self._float_spin(-100000, 100000, 1)
+        self.rotation_center_y_spin = self._float_spin(-100000, 100000, 1)
+        self.rotation_center_x_spin.setReadOnly(True)
+        self.rotation_center_y_spin.setReadOnly(True)
+        self.calibration_status_label = QLabel("Calibration: image center")
+        self.calibrate_center_button = QPushButton("Calibrate Center")
+        self.clear_calibration_button = QPushButton("Clear Calibration")
+        self.calibrate_center_button.clicked.connect(self.open_center_calibration_dialog)
+        self.clear_calibration_button.clicked.connect(self.clear_camera_center_calibration)
+        self.calibration_dialog: Optional[QDialog] = None
+        self.calibration_status_dialog_label: Optional[QLabel] = None
+        self.calibration_active = False
+        self.rotation_calibrator: Optional[RotationCenterCalibrator] = None
         self.center_image_check = QCheckBox("Center image on reticle")
         self.center_reticle_visible_check = QCheckBox("Show center reticle")
         self.spider_visible_check = QCheckBox("Show spider vanes")
@@ -894,6 +1220,11 @@ class MainWindow(QMainWindow):
         global_form.addRow("", self.spider_visible_check)
         global_form.addRow("Center X", self.center_x_spin)
         global_form.addRow("Center Y", self.center_y_spin)
+        global_form.addRow("Rotation Center X", self.rotation_center_x_spin)
+        global_form.addRow("Rotation Center Y", self.rotation_center_y_spin)
+        global_form.addRow("", self.calibration_status_label)
+        global_form.addRow("", self.calibrate_center_button)
+        global_form.addRow("", self.clear_calibration_button)
         global_form.addRow("Transparency", self.opacity_spin)
         global_form.addRow("Spider vanes", self.spider_count_spin)
         global_form.addRow("Spider angle", self.spider_angle_spin)
@@ -1031,6 +1362,7 @@ class MainWindow(QMainWindow):
         if ascom_driver_id:
             self.camera_settings.ascom_driver_id = ascom_driver_id
         source.frame_ready.connect(self.canvas.set_frame)
+        source.frame_ready.connect(self.handle_calibration_frame)
         source.status.connect(self.set_status)
         source.capabilities.connect(self.apply_camera_capabilities)
         source.set_camera_parameters(
@@ -1109,8 +1441,7 @@ class MainWindow(QMainWindow):
         self.binning2_check.blockSignals(False)
 
     def nudge_center(self, dx: float, dy: float) -> None:
-        self.canvas.center_x += dx
-        self.canvas.center_y += dy
+        self.canvas.set_reticle_center(self.canvas.center_x + dx, self.canvas.center_y + dy)
         self.sync_global_editor()
         if self.canvas.center_image_on_reticle:
             self.canvas.center_view_on_reticle()
@@ -1191,6 +1522,8 @@ class MainWindow(QMainWindow):
             self.spider_visible_check,
             self.center_x_spin,
             self.center_y_spin,
+            self.rotation_center_x_spin,
+            self.rotation_center_y_spin,
             self.opacity_spin,
             self.spider_count_spin,
             self.spider_angle_spin,
@@ -1206,6 +1539,11 @@ class MainWindow(QMainWindow):
         self.spider_visible_check.setChecked(self.canvas.spider.enabled)
         self.center_x_spin.setValue(self.canvas.center_x)
         self.center_y_spin.setValue(self.canvas.center_y)
+        self.rotation_center_x_spin.setValue(self.canvas.camera_rotation_center_x)
+        self.rotation_center_y_spin.setValue(self.canvas.camera_rotation_center_y)
+        status = "Calibration: calibrated" if self.canvas.has_camera_center_calibration else "Calibration: image center"
+        self.calibration_status_label.setText(status)
+        self.clear_calibration_button.setEnabled(self.canvas.has_camera_center_calibration)
         self.opacity_spin.setValue(self.canvas.overlay_opacity)
         self.spider_count_spin.setValue(self.canvas.spider.vane_count if self.canvas.spider.enabled else 0)
         self.spider_angle_spin.setValue(self.canvas.spider.angle_degrees)
@@ -1219,8 +1557,7 @@ class MainWindow(QMainWindow):
     def apply_global_editor(self) -> None:
         old_center_x = self.canvas.center_x
         old_center_y = self.canvas.center_y
-        self.canvas.center_x = self.center_x_spin.value()
-        self.canvas.center_y = self.center_y_spin.value()
+        self.canvas.set_reticle_center(self.center_x_spin.value(), self.center_y_spin.value())
         was_centering = self.canvas.center_image_on_reticle
         self.canvas.center_image_on_reticle = self.center_image_check.isChecked()
         self.canvas.center_reticle_visible = self.center_reticle_visible_check.isChecked()
@@ -1240,6 +1577,142 @@ class MainWindow(QMainWindow):
             self.canvas.center_view_on_reticle()
         else:
             self.canvas.update()
+
+    def clear_camera_center_calibration(self) -> None:
+        self.canvas.clear_camera_center_calibration()
+        self.sync_global_editor()
+        if self.canvas.center_image_on_reticle:
+            self.canvas.center_view_on_reticle()
+        else:
+            self.canvas.update()
+
+    def open_center_calibration_dialog(self) -> None:
+        try:
+            import cv2  # noqa: F401
+            import numpy  # noqa: F401
+        except Exception as exc:
+            QMessageBox.critical(self, "Calibration unavailable", f"Install OpenCV and NumPy first.\n\n{exc}")
+            return
+
+        if isinstance(self.source, FallbackFrameSource):
+            QMessageBox.information(self, "Connect a camera", "Choose Webcam, Basler, or ASCOM before calibrating the camera center.")
+            return
+
+        self.rotation_calibrator = RotationCenterCalibrator()
+        self.calibration_active = False
+        self.canvas.set_calibration_preview(None)
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Camera Center Calibration")
+        layout = QVBoxLayout(dialog)
+
+        info = QLabel(
+            "Start recording, then slowly rotate the camera close to 360 degrees. "
+            "The software will track multiple image features and estimate the true camera rotation center."
+        )
+        info.setWordWrap(True)
+        layout.addWidget(info)
+
+        self.calibration_status_dialog_label = QLabel("Ready. Keep the image stable, then start recording.")
+        self.calibration_status_dialog_label.setWordWrap(True)
+        layout.addWidget(self.calibration_status_dialog_label)
+
+        button_row = QHBoxLayout()
+        start_button = QPushButton("Start Recording")
+        apply_button = QPushButton("Apply Calibration")
+        cancel_button = QPushButton("Cancel")
+        apply_button.setEnabled(False)
+        button_row.addWidget(start_button)
+        button_row.addWidget(apply_button)
+        button_row.addWidget(cancel_button)
+        layout.addLayout(button_row)
+
+        def start_recording() -> None:
+            if self.rotation_calibrator is None:
+                self.rotation_calibrator = RotationCenterCalibrator()
+            self.rotation_calibrator.reset()
+            self.calibration_active = True
+            self.canvas.set_calibration_preview(None)
+            apply_button.setEnabled(True)
+            start_button.setEnabled(False)
+            self._set_calibration_dialog_status("Recording. Rotate the camera slowly and smoothly.")
+
+        def apply_calibration() -> None:
+            if self.rotation_calibrator is None:
+                return
+            self.calibration_active = False
+            try:
+                result = self.rotation_calibrator.finish()
+            except Exception as exc:
+                QMessageBox.warning(dialog, "Calibration failed", str(exc))
+                start_button.setEnabled(True)
+                return
+
+            self.canvas.set_camera_rotation_center(result["x"], result["y"], calibrated=True, preserve_reticle=True)
+            self.canvas.set_calibration_preview(None)
+            self.sync_global_editor()
+            if self.canvas.center_image_on_reticle:
+                self.canvas.center_view_on_reticle()
+            else:
+                self.canvas.update()
+            self.set_status(
+                "Camera center calibrated: "
+                f"X={result['x']:.2f}, Y={result['y']:.2f}; "
+                f"tracks {result['tracks_used']}/{result['tracks_total']}, "
+                f"mean residual {result['mean_residual']:.2f}px, "
+                f"mean arc {result['mean_coverage_degrees']:.0f} deg, frames {result['frames']}."
+            )
+            dialog.accept()
+
+        def cancel_calibration() -> None:
+            self.calibration_active = False
+            self.canvas.set_calibration_preview(None)
+            dialog.reject()
+
+        start_button.clicked.connect(start_recording)
+        apply_button.clicked.connect(apply_calibration)
+        cancel_button.clicked.connect(cancel_calibration)
+        dialog.finished.connect(lambda _: self._finish_center_calibration_dialog())
+
+        self.calibration_dialog = dialog
+        dialog.show()
+
+    @Slot(QImage)
+    def handle_calibration_frame(self, frame: QImage) -> None:
+        if not self.calibration_active or self.rotation_calibrator is None:
+            return
+        try:
+            status = self.rotation_calibrator.add_frame(frame)
+            preview = self.rotation_calibrator.preview()
+        except Exception as exc:
+            self.calibration_active = False
+            self._set_calibration_dialog_status(f"Calibration stopped: {exc}")
+            return
+        self.canvas.set_calibration_preview(preview)
+        self._set_calibration_dialog_status(self._format_calibration_preview_status(status, preview))
+
+    def _set_calibration_dialog_status(self, message: str) -> None:
+        if self.calibration_status_dialog_label is not None:
+            self.calibration_status_dialog_label.setText(message)
+
+    def _finish_center_calibration_dialog(self) -> None:
+        self.calibration_active = False
+        self.calibration_dialog = None
+        self.calibration_status_dialog_label = None
+        self.canvas.set_calibration_preview(None)
+
+    def _format_calibration_preview_status(self, status: str, preview: dict) -> str:
+        center = preview.get("center")
+        quality = preview.get("quality")
+        if center is None or quality is None:
+            return status + "\nLive center: estimating..."
+        return (
+            status
+            + f"\nLive center: X={center[0]:.2f}, Y={center[1]:.2f}; "
+            + f"accepted tracks={quality['accepted_tracks']}, "
+            + f"mean residual={quality['mean_residual']:.2f}px, "
+            + f"mean arc={quality['mean_coverage_degrees']:.0f} deg."
+        )
 
     def sync_camera_editor(self) -> None:
         controls = (
@@ -1308,6 +1781,11 @@ class MainWindow(QMainWindow):
         return {
             "center_x": self.canvas.center_x,
             "center_y": self.canvas.center_y,
+            "camera_rotation_center_x": self.canvas.camera_rotation_center_x,
+            "camera_rotation_center_y": self.canvas.camera_rotation_center_y,
+            "center_offset_x": self.canvas.center_offset_x,
+            "center_offset_y": self.canvas.center_offset_y,
+            "has_camera_center_calibration": self.canvas.has_camera_center_calibration,
             "center_image_on_reticle": self.canvas.center_image_on_reticle,
             "center_reticle_visible": self.canvas.center_reticle_visible,
             "overlay_opacity": self.canvas.overlay_opacity,
@@ -1318,12 +1796,32 @@ class MainWindow(QMainWindow):
 
     def apply_profile_data(self, data: dict) -> None:
         raw_circles = data.get("circles", [])
+        if "camera_rotation_center_x" in data and "camera_rotation_center_y" in data:
+            rotation_center_x = float(data["camera_rotation_center_x"])
+            rotation_center_y = float(data["camera_rotation_center_y"])
+        else:
+            rotation_center_x = self.canvas.frame.width() / 2 if self.canvas.frame else 640.0
+            rotation_center_y = self.canvas.frame.height() / 2 if self.canvas.frame else 360.0
+        has_calibration = bool(data.get("has_camera_center_calibration", False))
+
         if "center_x" in data and "center_y" in data:
-            self.canvas.center_x = float(data["center_x"])
-            self.canvas.center_y = float(data["center_y"])
+            center_x = float(data["center_x"])
+            center_y = float(data["center_y"])
         elif raw_circles and "x" in raw_circles[0] and "y" in raw_circles[0]:
-            self.canvas.center_x = float(raw_circles[0]["x"])
-            self.canvas.center_y = float(raw_circles[0]["y"])
+            center_x = float(raw_circles[0]["x"])
+            center_y = float(raw_circles[0]["y"])
+        else:
+            center_x = rotation_center_x
+            center_y = rotation_center_y
+
+        self.canvas.set_camera_rotation_center(rotation_center_x, rotation_center_y, has_calibration, preserve_reticle=False)
+        if "center_offset_x" in data and "center_offset_y" in data:
+            self.canvas.center_offset_x = float(data["center_offset_x"])
+            self.canvas.center_offset_y = float(data["center_offset_y"])
+            self.canvas.set_camera_rotation_center(rotation_center_x, rotation_center_y, has_calibration, preserve_reticle=False)
+        else:
+            self.canvas.set_reticle_center(center_x, center_y)
+
         self.canvas.center_image_on_reticle = bool(data.get("center_image_on_reticle", False))
         self.canvas.center_reticle_visible = bool(data.get("center_reticle_visible", True))
         self.canvas.overlay_opacity = float(data.get("overlay_opacity", 1.0))

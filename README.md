@@ -17,6 +17,8 @@ and spider vanes stay aligned with the image while you inspect details.
 - ASCOM 2x binning toggle when the selected ASCOM driver supports it
 - Pan and zoom camera view
 - Shared global center for all circles and spider vanes
+- Separate camera rotation center model with reticle offset stored relative to it
+- Multi-feature camera center calibration from a rotated live camera feed
 - Optional view centering on the shared reticle while zooming
 - Global overlay transparency from `0` to `1`
 - Multiple collimation circles with per-circle radius, thickness, color, and label
@@ -109,6 +111,8 @@ format and is stored beside `app.py`.
 
 Profiles include:
 
+- camera rotation center and calibration flag
+- reticle offset from the camera rotation center
 - shared overlay center
 - global overlay transparency
 - circle definitions
@@ -120,3 +124,14 @@ Profiles include:
 Overlay geometry is stored in camera pixel coordinates. The same view transform
 is applied to the video frame and overlays, which keeps the drawn alignment
 objects registered to the camera image during pan and zoom.
+
+## Camera Center Calibration
+
+Use `Calibrate Center` when the camera sensor is not perfectly centered in the
+camera body. Start recording, slowly rotate the camera, then apply the
+calibration. The app tracks multiple image features, fits circular paths to
+stable tracks, rejects noisy tracks, and stores the estimated camera rotation
+center separately from the editable reticle `Center X/Y`. While recording, the
+live video shows the longest active feature tracks as arcs, accepted fitted arcs,
+and a temporary live estimated rotation center. The actual reticle center is not
+changed until you click `Apply Calibration`.
